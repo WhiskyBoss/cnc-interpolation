@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CNC 插補與前瞻 CNC Interpolation</title>
+<style>
+:root{--bg:#f5f3f8;--card:#fff;--ink:#221a33;--mut:#665d7d;--acc:#6a2fc0;--acc2:#e07b24;--line:#e0d9ee}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{background:linear-gradient(135deg,#34105e,#6a2fc0 60%,#9a5fe0);color:#fff;padding:22px 16px 18px}
+header h1{margin:0;font-size:1.45rem}header p{margin:6px 0 0;opacity:.92;font-size:.92rem;max-width:800px}
+main{max-width:980px;margin:0 auto;padding:14px 12px 30px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:0 1px 4px rgba(50,20,90,.06)}
+.card h2{margin:0 0 10px;font-size:1.05rem}
+.grid{display:grid;gap:10px}@media(min-width:720px){.grid2{grid-template-columns:1fr 1fr}}
+label.ctl{display:block;font-size:.86rem;color:var(--mut)}label.ctl b{color:var(--ink);float:right;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc);margin:4px 0 2px}
+select,button{font:inherit;border-radius:9px;border:1px solid var(--line);padding:8px 12px;background:#fff;color:var(--ink)}
+button{cursor:pointer;background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
+button.ghost{background:#fff;color:var(--acc)}
+.btnrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+.kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}@media(min-width:720px){.kpis{grid-template-columns:repeat(4,1fr)}}
+.kpi{background:#f1eafd;border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.kpi .v{font-size:1.2rem;font-weight:700;font-variant-numeric:tabular-nums}.kpi .k{font-size:.78rem;color:var(--mut)}
+canvas{width:100%;height:auto;display:block;background:#fdfcff;border:1px solid var(--line);border-radius:12px}
+table{width:100%;border-collapse:collapse;font-size:.86rem;font-variant-numeric:tabular-nums}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right}th:first-child,td:first-child{text-align:left}
+th{color:var(--mut);font-weight:600}.scroll{overflow-x:auto}
+.note{font-size:.85rem;color:var(--mut)}
+footer{max-width:980px;margin:0 auto;padding:0 16px 28px;font-size:.8rem;color:var(--mut)}
+code{background:#f1eafd;padding:1px 5px;border-radius:5px}
+</style>
+</head>
+<body>
+<header>
+<h1>🎯 CNC 插補與前瞻 CNC Interpolation</h1>
+<p>控制器如何在轉角前先減速？<strong>前瞻（look-ahead）</strong>沿路徑弧長做前向／後向掃描，結合轉角圓弧混合（corner blending）的向心加速度上限 <code>v ≤ √(a<sub>n</sub>·r)</code>，算出每一點允許速度；單段點到點移動則用<strong>加加速度（jerk）受限的七段 S 曲線</strong>精確解析生成。</p>
+</header>
+<main>
+<section class="card">
+<h2>🎛️ 運動參數</h2>
+<div class="grid grid2">
+<div>
+<label class="ctl">路徑
+<select id="inPath" style="width:100%;margin-top:4px">
+<option value="rect">矩形輪廓 160×100（4 個 90° 轉角）</option>
+<option value="star">星形（尖銳轉角）</option>
+<option value="zigzag">鋸齒掃描</option>
+<option value="scurve">S 形曲線（多段小折線）</option>
+</select></label>
+<label class="ctl">最大進給 v<sub>max</sub>（mm/s） <b id="vVmax">200</b><input type="range" id="inVmax" min="40" max="500" step="10" value="200"></label>
+<label class="ctl">最大加速度 a<sub>max</sub>（mm/s²） <b id="vAmax">800</b><input type="range" id="inAmax" min="100" max="3000" step="50" value="800"></label>
+<label class="ctl">最大加加速度 jerk（mm/s³） <b id="vJerk">8000</b><input type="range" id="inJerk" min="1000" max="40000" step="1000" value="8000"></label>
+</div>
+<div>
+<label class="ctl">轉角混合半徑 r（mm） <b id="vBlend">8</b><input type="range" id="inBlend" min="0" max="30" step="1" value="8"></label>
+<label class="ctl">向心加速度上限 a<sub>n</sub>（mm/s²） <b id="vAn">600</b><input type="range" id="inAn" min="100" max="3000" step="50" value="600"></label>
+<label class="ctl">S 曲線移動距離 D（mm） <b id="vDist">300</b><input type="range" id="inDist" min="5" max="800" step="5" value="300"></label>
+<label class="ctl">進給倍率 Override（%） <b id="vOvr">100%</b><input type="range" id="inOvr" min="10" max="150" step="5" value="100"></label>
+</div>
+</div>
+<div class="btnrow"><button type="button" id="btnPlay">▶ 播放插補動畫</button>
+<span class="note" id="playInfo">動畫以即時速度沿前瞻速度剖面移動（慢動作 0.5×）。</span></div>
+</section>
+
+<section class="card">
+<h2>🛣️ 路徑與前瞻速度剖面 v(s)</h2>
+<div class="kpis">
+<div class="kpi"><div class="v" id="kLen">—</div><div class="k">路徑長（mm，含混合圓弧）</div></div>
+<div class="kpi"><div class="v" id="kTime">—</div><div class="k">行程時間（s，梯形剖面積分）</div></div>
+<div class="kpi"><div class="v" id="kPeak">—</div><div class="k">實際峰值速度（mm/s）</div></div>
+<div class="kpi"><div class="v" id="kCorner">—</div><div class="k">最慢轉角速度（mm/s）</div></div>
+</div>
+<canvas id="cvPath" width="920" height="400" aria-label="路徑圖"></canvas>
+<canvas id="cvVel" width="920" height="300" aria-label="速度剖面圖" style="margin-top:10px"></canvas>
+<p class="note">上：路徑（橘點＝轉角混合圓弧，紅圈＝目前位置）。下：v(s) 剖面——灰色虛線為 v<sub>max</sub>，凹口即轉角向心上限與加減速斜坡；把混合半徑拉到 0，轉角速度歸零（每角必停）。</p>
+<div class="scroll"><table id="tblCorner"></table></div>
+</section>
+
+<section class="card">
+<h2>📈 七段 S 曲線（jerk-limited）</h2>
+<div class="kpis">
+<div class="kpi"><div class="v" id="kST">—</div><div class="k">總時間（s）</div></div>
+<div class="kpi"><div class="v" id="kSVp">—</div><div class="k">峰值速度（mm/s）</div></div>
+<div class="kpi"><div class="v" id="kSAp">—</div><div class="k">峰值加速度（mm/s²）</div></div>
+<div class="kpi"><div class="v" id="kSRegime">—</div><div class="k">區間型態</div></div>
+</div>
+<canvas id="cvS" width="920" height="330" aria-label="S曲線圖"></canvas>
+<p class="note">七段：+jerk → 等加速度 → −jerk → 等速 → −jerk → 等減速度 → +jerk。距離短時等速段消失、峰值速度達不到 v<sub>max</sub>；更短時連 a<sub>max</sub> 也達不到（三角形加速度）。本頁以分段多項式精確積分取樣，非數值模擬近似。把 D 拉到 5 mm 觀察型態切換。</p>
+<div class="scroll"><table id="tblPhase"></table></div>
+</section>
+
+<section class="card">
+<h2>🧮 演算法筆記</h2>
+<p class="note">前瞻：路徑先以混合圓弧取代尖角（切點距離 t = r·tan(φ/2)，φ 為轉向角，且 t 不超過相鄰段長 45%，超出則縮小實際 r），再以弧長 ds≈0.5 mm 重取樣。每點速度上限 = min(v<sub>max</sub>, √(a<sub>n</sub>·r<sub>局部</sub>))；後向掃描保證「來得及減速」v<sub>i</sub> ≤ √(v<sub>i+1</sub>²+2a·ds)，前向掃描保證「加速能力」v<sub>i+1</sub> ≤ √(v<sub>i</sub>²+2a·ds)。起訖速度為 0。行程時間以 Σ 2ds/(v<sub>i</sub>+v<sub>i+1</sub>) 積分。注意：前瞻剖面為加速度受限；jerk 限制在 S 曲線段精確處理，實機控制器會再以 jerk 限制平滑 v(s) 剖面。</p>
+</section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途之教學模型，參數與路徑皆為示意，不代表任何 CNC 控制器之實際插補行為，亦不可用於機台調機或安全相關決策。</footer>
+
+<script>
+"use strict";
+/* ---------- Corner blending ---------- */
+function blendPath(points,blendR,closed){
+  /* returns {pts:[{x,y,r,corner}], corners:[{index,turnDeg,rUsed,vLimit placeholder}]}
+     pts are dense polyline vertices (straights keep endpoints, arcs sampled). */
+  var n=points.length,corners=[],out=[];
+  function P(i){return points[((i%n)+n)%n];}
+  var idxs=[];
+  for(var i=0;i<n;i++)idxs.push(i);
+  if(!closed)idxs=idxs.slice(1,n-1);
+  var blendInfo={};
+  idxs.forEach(function(i){
+    var prev=P(i-1),cur=P(i),next=P(i+1);
+    var v1=[cur[0]-prev[0],cur[1]-prev[1]],v2=[next[0]-cur[0],next[1]-cur[1]];
+    var l1=Math.hypot(v1[0],v1[1]),l2=Math.hypot(v2[0],v2[1]);
+    if(l1<1e-9||l2<1e-9)return;
+    var u1=[v1[0]/l1,v1[1]/l1],u2=[v2[0]/l2,v2[1]/l2];
+    var dot=Math.max(-1,Math.min(1,u1[0]*u2[0]+u1[1]*u2[1]));
+    var phi=Math.acos(dot); /* turn angle, 0 = straight */
+    if(phi<1e-4||blendR<=0){
+      blendInfo[i]={r:0,phi:phi,t:0};return;
+    }
+    var t=blendR*Math.tan(phi/2);
+    var tMax=0.45*Math.min(l1,l2);
+    var rUsed=blendR;
+    if(t>tMax){t=tMax;rUsed=t/Math.tan(phi/2);}
+    blendInfo[i]={r:rUsed,phi:phi,t:t,u1:u1,u2:u2};
+  });
+  function pushPt(x,y,r,corner){out.push({x:x,y:y,r:r||0,corner:corner==null?-1:corner});}
+  var start=closed?0:0;
+  if(!closed)pushPt(points[0][0],points[0][1],0,-1);
+  for(var k=0;k<n;k++){
+    var i2=closed?k:k;
+    if(!closed&&(i2===0||i2===n-1))continue;
+    var cur2=P(i2),bi=blendInfo[i2];
+    if(!bi||bi.r<=0){
+      pushPt(cur2[0],cur2[1],0,corners.length);
+      corners.push({x:cur2[0],y:cur2[1],turnDeg:bi?bi.phi*180/Math.PI:0,r:0});
+    }else{
+      var t1=[cur2[0]-bi.u1[0]*bi.t,cur2[1]-bi.u1[1]*bi.t];
+      var t2=[cur2[0]+bi.u2[0]*bi.t,cur2[1]+bi.u2[1]*bi.t];
+      /* arc centre: offset from t1 along inward normal */
+      var sgn=(bi.u1[0]*bi.u2[1]-bi.u1[1]*bi.u2[0])>=0?1:-1;
+      var nrm=[-bi.u1[1]*sgn,bi.u1[0]*sgn];
+      var cen=[t1[0]+nrm[0]*bi.r,t1[1]+nrm[1]*bi.r];
+      var a1=Math.atan2(t1[1]-cen[1],t1[0]-cen[0]);
+      var steps=Math.max(3,Math.ceil(bi.phi/0.12));
+      var ci=corners.length;
+      for(var s2=0;s2<=steps;s2++){
+        var a=a1+sgn*bi.phi*s2/steps;
+        pushPt(cen[0]+bi.r*Math.cos(a),cen[1]+bi.r*Math.sin(a),bi.r,ci);
+      }
+      corners.push({x:cur2[0],y:cur2[1],turnDeg:bi.phi*180/Math.PI,r:bi.r});
+    }
+  }
+  if(!closed)pushPt(points[n-1][0],points[n-1][1],0,-1);
+  return {pts:out,corners:corners,closed:!!closed};
+}
+/* ---------- Arc-length resample + look-ahead ---------- */
+function lookAhead(blended,opts){
+  var pts=blended.pts,closed=blended.closed;
+  var seg=[],total=0;
+  var m=pts.length,segCount=closed?m:m-1;
+  for(var i=0;i<segCount;i++){
+    var a=pts[i],b=pts[(i+1)%m];
+    var L=Math.hypot(b.x-a.x,b.y-a.y);seg.push(L);total+=L;
+  }
+  var ds=0.5,N=Math.max(2,Math.ceil(total/ds));
+  var xs=[],ys=[],rs=[],ss=[];
+  var segIdx=0,segStart=0;
+  for(var k2=0;k2<=N;k2++){
+    var s=Math.min(total,k2*total/N);
+    while(segIdx<segCount-1&&segStart+seg[segIdx]<s){segStart+=seg[segIdx];segIdx++;}
+    var a2=pts[segIdx],b2=pts[(segIdx+1)%m];
+    var t=seg[segIdx]>0?(s-segStart)/seg[segIdx]:0;
+    xs.push(a2.x+t*(b2.x-a2.x));ys.push(a2.y+t*(b2.y-a2.y));
+    /* curvature only inside a blend arc: both endpoints same corner */
+    rs.push((a2.corner>=0&&a2.corner===b2.corner)?a2.r:0);
+    ss.push(s);
+  }
+  var vmax=opts.vmax*opts.override,amax=opts.amax,an=opts.an;
+  var vlim=[],v=[];
+  for(var j=0;j<=N;j++){
+    var lim=vmax;
+    if(rs[j]>0)lim=Math.min(lim,Math.sqrt(an*rs[j]));
+    vlim.push(lim);v.push(lim);
+  }
+  /* sharp corners (r=0 vertices): force near-zero limit at samples closest
+     to corner points */
+  blended.corners.forEach(function(c){
+    if(c.r>0)return;
+    var best=0,bd=Infinity;
+    for(var j2=0;j2<=N;j2++){
+      var d=Math.hypot(xs[j2]-c.x,ys[j2]-c.y);
+      if(d<bd){bd=d;best=j2;}
+    }
+    v[best]=0;vlim[best]=0;
+  });
+  v[0]=0;v[N]=0;
+  var step=total/N;
+  for(var b3=N-1;b3>=0;b3--) /* backward: braking */
+    v[b3]=Math.min(v[b3],Math.sqrt(v[b3+1]*v[b3+1]+2*amax*step));
+  for(var f=0;f<N;f++) /* forward: acceleration */
+    v[f+1]=Math.min(v[f+1],Math.sqrt(v[f]*v[f]+2*amax*step));
+  var time=0;
+  for(var q=0;q<N;q++){
+    var vm=(v[q]+v[q+1])/2;
+    if(vm>1e-9)time+=step/vm;
+  }
+  var cornerSpeeds=blended.corners.map(function(c){
+    var best=0,bd=Infinity;
+    for(var j3=0;j3<=N;j3++){
+      var d=Math.hypot(xs[j3]-c.x,ys[j3]-c.y);
+      if(d<bd){bd=d;best=j3;}
+    }
+    return {x:c.x,y:c.y,turnDeg:c.turnDeg,r:c.r,
+      vLimit:c.r>0?Math.min(vmax,Math.sqrt(an*c.r)):0,vActual:v[best]};
+  });
+  return {s:ss,x:xs,y:ys,v:v,vlim:vlim,length:total,time:time,ds:step,
+    peak:Math.max.apply(null,v),corners:cornerSpeeds};
+}
+function positionAt(profile,s){
+  var N=profile.s.length-1;
+  if(s<=0)return {x:profile.x[0],y:profile.y[0],v:profile.v[0]};
+  if(s>=profile.length)return {x:profile.x[N],y:profile.y[N],v:profile.v[N]};
+  var idx=Math.min(N-1,Math.floor(s/profile.ds));
+  var t=(s-profile.s[idx])/profile.ds;
+  return {x:profile.x[idx]+t*(profile.x[idx+1]-profile.x[idx]),
+          y:profile.y[idx]+t*(profile.y[idx+1]-profile.y[idx]),
+          v:profile.v[idx]+t*(profile.v[idx+1]-profile.v[idx])};
+}
+/* ---------- Jerk-limited S-curve (exact 7-segment) ---------- */
+function sCurve(D,vmax,amax,jerk){
+  function accelParams(vp){
+    if(vp>=amax*amax/jerk){
+      var Tj=amax/jerk,Ta=vp/amax-Tj;
+      return {Tj:Tj,Ta:Ta,aPeak:amax,Tacc:2*Tj+Ta};
+    }
+    var Tj2=Math.sqrt(vp/jerk);
+    return {Tj:Tj2,Ta:0,aPeak:jerk*Tj2,Tacc:2*Tj2};
+  }
+  var apMax=accelParams(vmax);
+  var sAccMax=vmax*apMax.Tacc/2;
+  var vp,Tcruise,regime;
+  if(2*sAccMax<=D){vp=vmax;Tcruise=(D-2*sAccMax)/vmax;regime="完整七段（達 v_max 與 a_max）";}
+  else{
+    var Tj=amax/jerk;
+    var vpQuad=amax*(-Tj+Math.sqrt(Tj*Tj+4*D/amax))/2;
+    if(vpQuad>=amax*amax/jerk){vp=vpQuad;regime="無等速段（達 a_max，未達 v_max）";}
+    else{vp=Math.pow(D*Math.sqrt(jerk)/2,2/3);regime="三角形加速度（a_max 與 v_max 皆未達）";}
+    Tcruise=0;
+    if(vp>=vmax){vp=vmax;regime="完整七段（達 v_max 與 a_max）";}
+  }
+  var ap=accelParams(vp);
+  if(2*(vp*ap.Tacc/2)>D+1e-9){ /* numeric guard for vmax<amax^2/jerk cruise case */
+    Tcruise=Math.max(0,(D-vp*ap.Tacc)/vp);
+  }
+  var phases=[
+    {jerk:jerk,dur:ap.Tj,name:"+jerk 加速"},
+    {jerk:0,dur:ap.Ta,name:"等加速度"},
+    {jerk:-jerk,dur:ap.Tj,name:"−jerk"},
+    {jerk:0,dur:Tcruise,name:"等速巡航"},
+    {jerk:-jerk,dur:ap.Tj,name:"−jerk 減速"},
+    {jerk:0,dur:ap.Ta,name:"等減速度"},
+    {jerk:jerk,dur:ap.Tj,name:"+jerk 收尾"}
+  ];
+  var T=phases.reduce(function(a,p){return a+p.dur;},0);
+  function sample(t){
+    if(t<=0)return {s:0,v:0,a:0,j:phases[0].jerk};
+    var s=0,v=0,a=0,rem=t;
+    for(var i=0;i<phases.length;i++){
+      var ph=phases[i],dt=Math.min(rem,ph.dur);
+      s+=v*dt+0.5*a*dt*dt+ph.jerk*dt*dt*dt/6;
+      v+=a*dt+0.5*ph.jerk*dt*dt;
+      a+=ph.jerk*dt;
+      rem-=dt;
+      if(rem<=1e-12)return {s:s,v:v,a:a,j:ph.jerk};
+    }
+    return {s:s,v:v,a:a,j:0};
+  }
+  return {D:D,vmax:vmax,amax:amax,jerk:jerk,vp:vp,aPeak:ap.aPeak,Tj:ap.Tj,Ta:ap.Ta,
+    Tcruise:Tcruise,T:T,phases:phases,regime:regime,sample:sample};
+}
+/* ---------- Paths ---------- */
+function pathPoints(name){
+  if(name==="rect")return {pts:[[-80,-50],[80,-50],[80,50],[-80,50]],closed:true};
+  if(name==="star"){var s=[];for(var k=0;k<10;k++){var r=k%2?38:85,a=Math.PI/5*k-Math.PI/2;s.push([r*Math.cos(a),r*Math.sin(a)]);}return {pts:s,closed:true};}
+  if(name==="zigzag"){var z=[];for(var i=0;i<6;i++){z.push([-90,-60+i*24]);z.push([90,-60+i*24]);}return {pts:z,closed:false};}
+  if(name==="scurve"){var c=[];for(var j=0;j<=40;j++){var x=-95+190*j/40;c.push([x,55*Math.sin(j/40*Math.PI*2)]);}return {pts:c,closed:false};}
+  return {pts:[[-80,-50],[80,-50],[80,50],[-80,50]],closed:true};
+}
+/* ---------- UI ---------- */
+function $(id){return document.getElementById(id);}
+function ctxOf(id){var c=$(id);if(!c||!c.getContext)return null;
+  try{return c.getContext("2d");}catch(e){return null;}}
+function readOpts(){
+  return {path:$("inPath").value,vmax:+$("inVmax").value,amax:+$("inAmax").value,
+    jerk:+$("inJerk").value,blend:+$("inBlend").value,an:+$("inAn").value,
+    dist:+$("inDist").value,override:+$("inOvr").value/100};
+}
+var lastProfile=null,lastSC=null,lastOpts=null,anim={playing:false,raf:0,t0:0};
+function drawPath(pos){
+  var ctx=ctxOf("cvPath");if(!ctx||!lastProfile)return;
+  ctx.clearRect(0,0,920,400);
+  var sc=2.6,cx=460,cy=200;
+  ctx.strokeStyle="#ece5f7";ctx.lineWidth=1;
+  for(var gx=-160;gx<=160;gx+=40){ctx.beginPath();ctx.moveTo(cx+gx*sc,0);ctx.lineTo(cx+gx*sc,400);ctx.stroke();}
+  for(var gy=-80;gy<=80;gy+=40){ctx.beginPath();ctx.moveTo(0,cy+gy*sc);ctx.lineTo(920,cy+gy*sc);ctx.stroke();}
+  var p=lastProfile;
+  ctx.strokeStyle="#6a2fc0";ctx.lineWidth=2.4;ctx.beginPath();
+  for(var i=0;i<p.x.length;i++){
+    var X=cx+p.x[i]*sc,Y=cy-p.y[i]*sc;
+    if(i===0)ctx.moveTo(X,Y);else ctx.lineTo(X,Y);
+  }
+  ctx.stroke();
+  ctx.fillStyle="#e07b24";
+  p.corners.forEach(function(c){ctx.beginPath();ctx.arc(cx+c.x*sc,cy-c.y*sc,4,0,7);ctx.fill();});
+  if(pos){
+    ctx.strokeStyle="#b3261e";ctx.lineWidth=2.4;ctx.beginPath();
+    ctx.arc(cx+pos.x*sc,cy-pos.y*sc,9,0,7);ctx.stroke();
+    ctx.fillStyle="#b3261e";ctx.beginPath();ctx.arc(cx+pos.x*sc,cy-pos.y*sc,3,0,7);ctx.fill();
+  }
+}
+function drawVel(){
+  var ctx=ctxOf("cvVel");if(!ctx||!lastProfile)return;
+  ctx.clearRect(0,0,920,300);
+  var p=lastProfile,L=60,R=900,T=24,B=258;
+  var vmaxPlot=Math.max(lastOpts.vmax*lastOpts.override,p.peak)*1.1;
+  ctx.strokeStyle="#c9bde6";ctx.strokeRect(L,T,R-L,B-T);
+  ctx.fillStyle="#665d7d";ctx.font="12px system-ui,sans-serif";ctx.textAlign="left";
+  ctx.fillText("v (mm/s)",L+4,T+14);
+  ctx.textAlign="right";ctx.fillText("s = "+Math.round(p.length)+" mm",R,B+18);
+  ctx.setLineDash([5,4]);ctx.strokeStyle="#999";ctx.beginPath();
+  var yv=B-(lastOpts.vmax*lastOpts.override)/vmaxPlot*(B-T);
+  ctx.moveTo(L,yv);ctx.lineTo(R,yv);ctx.stroke();ctx.setLineDash([]);
+  ctx.strokeStyle="#e07b24";ctx.lineWidth=1.2;ctx.beginPath();
+  for(var i=0;i<p.s.length;i++){
+    var X=L+p.s[i]/p.length*(R-L),Y=B-Math.min(p.vlim[i],vmaxPlot)/vmaxPlot*(B-T);
+    if(i===0)ctx.moveTo(X,Y);else ctx.lineTo(X,Y);
+  }
+  ctx.stroke();
+  ctx.strokeStyle="#6a2fc0";ctx.lineWidth=2.2;ctx.beginPath();
+  for(var j=0;j<p.s.length;j++){
+    var X2=L+p.s[j]/p.length*(R-L),Y2=B-p.v[j]/vmaxPlot*(B-T);
+    if(j===0)ctx.moveTo(X2,Y2);else ctx.lineTo(X2,Y2);
+  }
+  ctx.stroke();
+  ctx.fillStyle="#6a2fc0";ctx.textAlign="left";
+  ctx.fillText("前瞻剖面 v(s)",L+8,T+32);
+  ctx.fillStyle="#e07b24";ctx.fillText("速度上限（向心/尖角）",L+130,T+32);
+}
+function drawS(){
+  var ctx=ctxOf("cvS");if(!ctx||!lastSC)return;
+  ctx.clearRect(0,0,920,330);
+  var sc2=lastSC,L=60,R=900,T=24,B=282;
+  ctx.strokeStyle="#c9bde6";ctx.strokeRect(L,T,R-L,B-T);
+  var series=[
+    {key:"v",color:"#6a2fc0",max:Math.max(sc2.vp,1),label:"v"},
+    {key:"a",color:"#e07b24",max:Math.max(sc2.aPeak,1),label:"a"},
+    {key:"s",color:"#177245",max:Math.max(sc2.D,1),label:"s"}
+  ];
+  /* zero line for a (mid) */
+  ctx.strokeStyle="#e3dcf2";ctx.beginPath();
+  ctx.moveTo(L,(T+B)/2);ctx.lineTo(R,(T+B)/2);ctx.stroke();
+  series.forEach(function(sr,si){
+    ctx.strokeStyle=sr.color;ctx.lineWidth=2.2;ctx.beginPath();
+    for(var i=0;i<=240;i++){
+      var t=sc2.T*i/240,smp=sc2.sample(t),val=smp[sr.key];
+      var X=L+(sc2.T>0?t/sc2.T:0)*(R-L);
+      var Y=sr.key==="a"?(T+B)/2-val/sr.max*(B-T)/2*0.92:B-val/sr.max*(B-T)*0.92;
+      if(i===0)ctx.moveTo(X,Y);else ctx.lineTo(X,Y);
+    }
+    ctx.stroke();
+    ctx.fillStyle=sr.color;ctx.font="13px system-ui,sans-serif";ctx.textAlign="left";
+    ctx.fillText(sr.label+"(t)",L+8+si*52,T+16);
+  });
+  ctx.fillStyle="#665d7d";ctx.textAlign="right";
+  ctx.fillText("t = "+sc2.T.toFixed(3)+" s",R,B+20);
+}
+function render(){
+  var o=readOpts();lastOpts=o;
+  $("vVmax").textContent=o.vmax;$("vAmax").textContent=o.amax;$("vJerk").textContent=o.jerk;
+  $("vBlend").textContent=o.blend;$("vAn").textContent=o.an;$("vDist").textContent=o.dist;
+  $("vOvr").textContent=Math.round(o.override*100)+"%";
+  var pp=pathPoints(o.path);
+  var blended=blendPath(pp.pts,o.blend,pp.closed);
+  var prof=lookAhead(blended,o);lastProfile=prof;
+  $("kLen").textContent=Math.round(prof.length).toLocaleString("en-US");
+  $("kTime").textContent=prof.time.toFixed(2);
+  $("kPeak").textContent=Math.round(prof.peak);
+  $("kCorner").textContent=prof.corners.length?
+    Math.round(Math.min.apply(null,prof.corners.map(function(c){return c.vActual;}))):"—";
+  var h="<tr><th>轉角</th><th>轉向角</th><th>實際混合半徑 r (mm)</th><th>向心上限 √(a_n·r)</th><th>剖面實際速度</th></tr>";
+  prof.corners.forEach(function(c,i){
+    h+="<tr><td>#"+(i+1)+" ("+Math.round(c.x)+", "+Math.round(c.y)+")</td><td>"+
+      c.turnDeg.toFixed(0)+"°</td><td>"+c.r.toFixed(1)+"</td><td>"+
+      Math.round(c.vLimit)+"</td><td>"+Math.round(c.vActual)+"</td></tr>";
+  });
+  $("tblCorner").innerHTML=h;
+  var sc2=sCurve(o.dist,o.vmax*o.override,o.amax,o.jerk);lastSC=sc2;
+  $("kST").textContent=sc2.T.toFixed(3);
+  $("kSVp").textContent=Math.round(sc2.vp);
+  $("kSAp").textContent=Math.round(sc2.aPeak);
+  $("kSRegime").textContent=sc2.regime.split("（")[0];
+  var h2="<tr><th>段</th><th>jerk (mm/s³)</th><th>持續時間 (s)</th><th>段末 v</th><th>段末 a</th><th>段末 s</th></tr>";
+  var tAcc=0;
+  sc2.phases.forEach(function(ph,i){
+    tAcc+=ph.dur;var smp=sc2.sample(tAcc);
+    h2+="<tr><td>"+(i+1)+". "+ph.name+"</td><td>"+ph.jerk+"</td><td>"+ph.dur.toFixed(4)+
+      "</td><td>"+smp.v.toFixed(1)+"</td><td>"+smp.a.toFixed(0)+"</td><td>"+smp.s.toFixed(2)+"</td></tr>";
+  });
+  $("tblPhase").innerHTML=h2;
+  drawPath(null);drawVel();drawS();
+  return prof;
+}
+["inPath","inVmax","inAmax","inJerk","inBlend","inAn","inDist","inOvr"].forEach(function(id){
+  $(id).addEventListener("input",render);$(id).addEventListener("change",render);
+});
+$("btnPlay").addEventListener("click",function(){
+  if(anim.playing){anim.playing=false;$("btnPlay").textContent="▶ 播放插補動畫";drawPath(null);return;}
+  if(typeof requestAnimationFrame!=="function"||!lastProfile)return;
+  anim.playing=true;anim.t0=performance.now();
+  $("btnPlay").textContent="⏸ 停止";
+  /* integrate s(t) from profile: precompute cumulative time */
+  var p=lastProfile,times=[0];
+  for(var i=0;i<p.s.length-1;i++){
+    var vm=(p.v[i]+p.v[i+1])/2;
+    times.push(times[i]+(vm>1e-9?p.ds/vm:0));
+  }
+  var totalT=times[times.length-1];
+  function frame(now){
+    if(!anim.playing)return;
+    var t=(now-anim.t0)/1000*0.5;
+    if(t>=totalT){anim.playing=false;$("btnPlay").textContent="▶ 播放插補動畫";
+      drawPath(positionAt(p,p.length));return;}
+    var lo=0,hi=times.length-1;
+    while(lo<hi){var mid=(lo+hi)>>1;if(times[mid]<t)lo=mid+1;else hi=mid;}
+    var idx=Math.max(1,lo);
+    var frac=times[idx]>times[idx-1]?(t-times[idx-1])/(times[idx]-times[idx-1]):0;
+    var s=p.s[idx-1]+frac*p.ds;
+    var pos=positionAt(p,s);
+    drawPath(pos);
+    $("playInfo").textContent="t="+t.toFixed(2)+" s，s="+Math.round(s)+" mm，v="+Math.round(pos.v)+" mm/s（0.5× 慢動作）";
+    anim.raf=requestAnimationFrame(frame);
+  }
+  anim.raf=requestAnimationFrame(frame);
+});
+render();
+window.__app={blendPath:blendPath,lookAhead:lookAhead,positionAt:positionAt,
+  sCurve:sCurve,pathPoints:pathPoints,render:render};
+</script>
+</body>
+</html>
